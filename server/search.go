@@ -150,20 +150,26 @@ func (s *Server) globalSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(truncateRunes(rawQ, maxSearchQueryRunes))
 	if q == "" {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"query":   "",
-			"tasks":   []taskSearchHit{},
-			"workers": []db.WorkerSearchHit{},
+			"query":    "",
+			"tasks":    []taskSearchHit{},
+			"workers":  []db.WorkerSearchHit{},
+			"files":    []fileSearchHit{},
+			"indexing": false,
 		})
 		return
 	}
 
 	limit := defaultSearchLimit
+	dirLimit := defaultDirSearchLimit
+	fileLimit := defaultFileSearchLimit
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			if n > maxSearchLimit {
 				n = maxSearchLimit
 			}
 			limit = n
+			dirLimit = n
+			fileLimit = n
 		}
 	}
 
@@ -198,10 +204,17 @@ func (s *Server) globalSearch(w http.ResponseWriter, r *http.Request) {
 		workers = []db.WorkerSearchHit{}
 	}
 
+	files, indexing := s.wsSearch(r.Context(), q, dirLimit, fileLimit)
+	if files == nil {
+		files = []fileSearchHit{}
+	}
+
 	resp := map[string]any{
-		"query":   q,
-		"tasks":   tasks,
-		"workers": workers,
+		"query":    q,
+		"tasks":    tasks,
+		"workers":  workers,
+		"files":    files,
+		"indexing": indexing,
 	}
 	if workersErr {
 		resp["workers_error"] = true

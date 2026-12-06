@@ -377,10 +377,18 @@ export interface WorkerSearchHit {
   state: string;
   owner?: string;
 }
+export interface FileSearchHit {
+  name: string;
+  path: string;
+  dir: boolean;
+  size: number;
+}
 export interface GlobalSearchResponse {
   query: string;
   tasks: TaskSearchHit[];
   workers: WorkerSearchHit[];
+  files: FileSearchHit[];
+  indexing?: boolean;
   workers_error?: boolean;
 }
 

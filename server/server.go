@@ -92,9 +92,10 @@ type Server struct {
 	modelDialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	modelRootCAs        *x509.CertPool
 
-	loginLimit      *loginLimiter // per-IP attempt limit on POST /api/auth/login
-	pwdLimit        *loginLimiter // attempt limit on POST /api/auth/change-password (IP + session token)
-	searchLimit     searchLimiter // per-IP rate limit on GET /api/search
+	loginLimit      *loginLimiter      // per-IP attempt limit on POST /api/auth/login
+	pwdLimit        *loginLimiter      // attempt limit on POST /api/auth/change-password (IP + session token)
+	searchLimit     searchLimiter      // per-IP rate limit on GET /api/search
+	wsSearchIdx     wsSearchIndexCache // bounded in-memory workspace search index
 	searchWorkersFn func(ctx context.Context, q string, limit int) ([]db.WorkerSearchHit, error)
 	trustedProxies  []netip.Prefix // ARTEX_TRUSTED_PROXIES; see clientIP
 
