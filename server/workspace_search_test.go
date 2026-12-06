@@ -28,40 +28,152 @@ func TestWsSearchExcludesInternalAndDeniedSubtrees(t *testing.T) {
 	mustWrite("reports/report-2026.pdf", "%PDF-1.4")
 	mustWrite("exfil/docs/report-summary.txt", "ok")
 
-	// Platform-internal and denied subtrees that must never be indexed.
+	// Platform-internal, private, and sensitive root files that must never be indexed.
 	denied := []string{
+		"archives/report-archive.tar.gz",
+		"browser-profiles/task-7/Cookies",
+		"drafts/report-draft.txt",
 		"egress-audit/report-audit.log",
+		"evidence/blobs/ab/report-blob.bin",
 		"exec-home/report-home.txt",
 		"exec-scripts/report-script.sh",
+		"noa/compaction-1.json",
 		"sessions/report-session.json",
 		"spill/report-spill.txt",
 		"tasks/99/report-task.txt",
 		"transcripts/report-transcript.jsonl",
 		"traffic/_ca/report-secret.pem",
-		"archives/report-archive.tar.gz",
-		".exec-permissions-v1/report-perm.json",
 		".delete-staging/report-trash.txt",
+		".delete-staging-7-1700000000/report-staged.txt",
+		".exec-permissions-v1/report-perm.json",
+		".tools/report-tool.py",
+		"jwt.key",
+		"secret.key",
+		".env",
 	}
 	for _, rel := range denied {
 		mustWrite(rel, "internal")
 	}
 
 	s := &Server{m: &Manager{dir: dir}}
-	hits, _ := s.wsSearch(context.Background(), "report", 20, 20)
-
-	got := make(map[string]bool, len(hits))
-	for _, h := range hits {
-		got[h.Path] = true
-	}
-
-	if !got["reports"] || !got["reports/report-2026.pdf"] || !got["exfil/docs/report-summary.txt"] {
-		t.Fatalf("expected user workspace hits, got %+v", hits)
-	}
-	for _, rel := range denied {
-		if got[rel] {
-			t.Fatalf("internal/denied path %q leaked into workspace search results: %+v", rel, hits)
+	for _, q := range []string{"report", "Cookies", "compaction", "jwt.key", "secret.key", ".env"} {
+		hits, _ := s.wsSearch(context.Background(), q, 30, 30)
+		got := make(map[string]bool, len(hits))
+		for _, h := range hits {
+			got[h.Path] = true
+		}
+		if q == "report" {
+			if !got["reports"] || !got["reports/report-2026.pdf"] || !got["exfil/docs/report-summary.txt"] {
+				t.Fatalf("expected user workspace hits, got %+v", hits)
+			}
+		}
+		for _, rel := range denied {
+			if got[rel] {
+				t.Fatalf("internal/denied path %q leaked into workspace search for %q: %+v", rel, q, hits)
+			}
 		}
 	}
+}
+
+func TestWsSearchRejectsIntermediateSymlinkSwapInsideTTL(t *testing.T) {
+	dir := t.TempDir()
+	// Create denied traffic/_ca/mitmproxy-ca.pem and an allowed docs/sub/mitmproxy-ca.pem.
+	caDir := filepath.Join(dir, "traffic", "_ca")
+	if err := os.MkdirAll(caDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caDir, "mitmproxy-ca.pem"), []byte("PRIVATE-CA-KEY-BYTES"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(dir, "docs", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "mitmproxy-ca.pem"), []byte("benign"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: &Manager{dir: dir}}
+
+	// Prime the cache while docs/sub is a real directory.
+	beforeHits, _ := s.wsSearch(context.Background(), "mitmproxy-ca", 10, 10)
+	if len(beforeHits) != 1 || beforeHits[0].Path != "docs/sub/mitmproxy-ca.pem" {
+		t.Fatalf("expected initial hit before intermediate swap, got %+v", beforeHits)
+	}
+
+	// Swap the intermediate directory docs/sub for an in-root symlink to ../traffic/_ca.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "traffic", "_ca"), subDir); err != nil {
+		t.Skipf("symlink creation unavailable on this OS/privilege level: %v", err)
+	}
+
+	// Cached search must reject the file because intermediate component docs/sub is now a symlink.
+	afterHits, _ := s.wsSearch(context.Background(), "mitmproxy-ca", 10, 10)
+	for _, h := range afterHits {
+		if h.Path == "docs/sub/mitmproxy-ca.pem" {
+			t.Fatalf("intermediate symlink swap leaked denied CA file through cached search: %+v", afterHits)
+		}
+	}
+}
+
+func TestWsSearchIndexingTrueToFalseTransition(t *testing.T) {
+	dir := t.TempDir()
+	// Create a shallow directory and a deeper directory so partial snapshot
+	// captures the first batch while full build finishes the rest.
+	for i := 0; i < 6; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("alpha_%02d.txt", i)), []byte("a"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deep := filepath.Join(dir, "sub", "deep")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deep, "omega_target.txt"), []byte("z"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	releaseFull := make(chan struct{})
+	s := &Server{
+		m: &Manager{dir: dir},
+		wsSearchIdx: wsSearchIndexCache{
+			partialEntries: 3,
+			afterPartial: func() {
+				<-releaseFull
+			},
+		},
+	}
+
+	// First search returns partial results immediately with indexing=true.
+	partialHits, indexing := s.wsSearch(context.Background(), "alpha", 10, 10)
+	if !indexing {
+		t.Fatalf("expected indexing=true while full build is still blocked")
+	}
+	if len(partialHits) == 0 {
+		t.Fatalf("expected non-empty partial hits while indexing=true")
+	}
+
+	// Allow the full background build to finish.
+	close(releaseFull)
+	for i := 0; i < 50; i++ {
+		hits, stillIndexing := s.wsSearch(context.Background(), "omega_target", 10, 10)
+		if !stillIndexing {
+			if len(hits) != 1 || hits[0].Name != "omega_target.txt" {
+				t.Fatalf("expected omega_target.txt after indexing completed, got %+v", hits)
+			}
+			return
+		}
+		// Yield briefly while the background goroutine finishes sealing the final chunk.
+		s.wsSearchIdx.mu.Lock()
+		ch := s.wsSearchIdx.ready
+		s.wsSearchIdx.mu.Unlock()
+		if ch != nil {
+			<-ch
+		}
+	}
+	t.Fatalf("timed out waiting for indexing to transition from true to false")
 }
 
 func TestWsSearchRejectsSymlinkSwapAfterIndexing(t *testing.T) {

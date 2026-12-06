@@ -30,19 +30,24 @@ type fileSearchHit struct {
 	Size int64  `json:"size"`
 }
 
-// wsSearchExcludedTopDirs are platform-internal top-level directories under
-// s.m.dir that must never be indexed or exposed via global workspace search.
+// wsSearchExcludedTopDirs are platform-internal/private top-level directories
+// under s.m.dir that must never be indexed or exposed via global search.
 var wsSearchExcludedTopDirs = map[string]bool{
 	"archives":             true,
+	"browser-profiles":     true,
+	"drafts":               true,
 	"egress-audit":         true,
+	"evidence":             true,
 	"exec-home":            true,
 	"exec-scripts":         true,
+	"noa":                  true,
 	"sessions":             true,
 	"spill":                true,
 	"tasks":                true,
 	"transcripts":          true,
-	".exec-permissions-v1": true,
 	".delete-staging":      true,
+	".exec-permissions-v1": true,
+	".tools":               true,
 }
 
 // wsSearchSkipDirs are cache/dependency/internal directories skipped at any
@@ -52,6 +57,25 @@ var wsSearchSkipDirs = map[string]bool{
 	".git":                 true,
 	".exec-permissions-v1": true,
 	".delete-staging":      true,
+}
+
+func isWsSearchSkippedDir(normSeg string) bool {
+	return wsSearchSkipDirs[normSeg] || strings.HasPrefix(normSeg, ".delete-staging-")
+}
+
+// isWsSearchExcludedRootFile reports whether a file directly under s.m.dir is
+// a sensitive server/state file (e.g. legacy jwt.key, secret.key, dotfiles,
+// SQLite databases, lock files) that must never be indexed.
+func isWsSearchExcludedRootFile(normSeg string) bool {
+	if strings.HasPrefix(normSeg, ".") {
+		return true
+	}
+	for _, suffix := range []string{".key", ".pem", ".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".lock"} {
+		if strings.HasSuffix(normSeg, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // wsIndexEntry is a compact pointer-free record for one workspace folder or
@@ -107,8 +131,10 @@ type wsSearchIndexCache struct {
 	ready        chan struct{}
 
 	// Optional overrides for unit tests; zero uses the production defaults.
-	maxEntries int
-	maxBytes   int64
+	maxEntries     int
+	maxBytes       int64
+	partialEntries int
+	afterPartial   func() // test hook invoked after partial snapshot is published
 }
 
 func (c *wsSearchIndexCache) limits() (int, int64) {
@@ -174,6 +200,11 @@ func (c *wsSearchIndexCache) get(reqCtx, buildCtx context.Context, realRoot stri
 
 func (c *wsSearchIndexCache) rebuild(buildCtx context.Context, realRoot string, partialDone, done chan struct{}) {
 	maxEntries, maxBytes := c.limits()
+	partialThreshold := c.partialEntries
+	if partialThreshold <= 0 {
+		partialThreshold = wsIndexChunkEntries
+	}
+	afterPartial := c.afterPartial
 	partialClosed := false
 	onPartial := func(snap *wsSearchIndex) {
 		if partialDone == nil {
@@ -188,9 +219,12 @@ func (c *wsSearchIndexCache) rebuild(buildCtx context.Context, realRoot string, 
 			partialClosed = true
 		}
 		c.mu.Unlock()
+		if afterPartial != nil {
+			afterPartial()
+		}
 	}
 
-	built := buildWsSearchIndex(buildCtx, realRoot, maxEntries, maxBytes, onPartial)
+	built := buildWsSearchIndex(buildCtx, realRoot, maxEntries, maxBytes, partialThreshold, onPartial)
 	c.mu.Lock()
 	if built != nil {
 		c.idx = built
@@ -211,6 +245,7 @@ func buildWsSearchIndex(
 	realRoot string,
 	maxEntries int,
 	maxBytes int64,
+	partialThreshold int,
 	onPartial func(*wsSearchIndex),
 ) *wsSearchIndex {
 	if ctx == nil {
@@ -282,7 +317,7 @@ func buildWsSearchIndex(
 			break
 		}
 		if !partialPublished && totalEntries > 0 &&
-			(len(curEntries) >= wsIndexChunkEntries || (totalEntries&0x0fff == 0 && time.Since(started) >= wsIndexPartialDelay)) {
+			(len(curEntries) >= partialThreshold || (totalEntries&0x0fff == 0 && time.Since(started) >= wsIndexPartialDelay)) {
 			publishPartial()
 		}
 
@@ -303,21 +338,26 @@ func buildWsSearchIndex(
 			if totalEntries >= maxEntries || totalBytes >= maxBytes {
 				break
 			}
-			// Never follow symlinks or special files.
+			// Never follow symlinks or index non-regular special files (FIFOs, sockets, devices).
 			if e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
-			name := e.Name()
 			isDir := e.IsDir()
+			if !isDir && !e.Type().IsRegular() {
+				continue
+			}
+			name := e.Name()
 			lower := strings.ToLower(name)
 			normSeg := strings.TrimRight(lower, ". ")
 			if isDir {
 				if cur.rel == "." && wsSearchExcludedTopDirs[normSeg] {
 					continue
 				}
-				if wsSearchSkipDirs[normSeg] {
+				if isWsSearchSkippedDir(normSeg) {
 					continue
 				}
+			} else if cur.rel == "." && isWsSearchExcludedRootFile(normSeg) {
+				continue
 			}
 			rel := name
 			if cur.rel != "." {
@@ -453,6 +493,52 @@ func (k *wsTopK) push(cand wsScoredEntry) {
 	}
 }
 
+// lstatNoIntermediateSymlinks verifies every path component of rel under root
+// with Lstat so neither the final entry nor any intermediate directory swapped
+// for an in-root symlink (e.g. pointing at ../traffic/_ca) within the cache
+// TTL can be followed.
+func lstatNoIntermediateSymlinks(root *os.Root, realRoot, rel string, wantDir bool) (os.FileInfo, bool) {
+	if rel == "" || rel == "." {
+		return nil, false
+	}
+	abs := filepath.Join(realRoot, filepath.FromSlash(rel))
+	if workspacePathDenied(realRoot, abs) {
+		return nil, false
+	}
+	segs := strings.Split(rel, "/")
+	var cur string
+	var info os.FileInfo
+	for i, seg := range segs {
+		if i == 0 {
+			cur = seg
+		} else {
+			cur += "/" + seg
+		}
+		fi, err := root.Lstat(cur)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return nil, false
+		}
+		if i < len(segs)-1 {
+			if !fi.IsDir() {
+				return nil, false
+			}
+		} else {
+			info = fi
+		}
+	}
+	if info == nil {
+		return nil, false
+	}
+	if wantDir {
+		if !info.IsDir() {
+			return nil, false
+		}
+	} else if !info.Mode().IsRegular() {
+		return nil, false
+	}
+	return info, true
+}
+
 // wsSearch performs a confined fuzzy search of workspace folders and files
 // matching query using a cached, memory-bounded chunked index. Symlinks are
 // never followed (verified again via root.Lstat on returned file hits) and
@@ -550,10 +636,7 @@ func (s *Server) wsSearch(ctx context.Context, query string, dirLimit, fileLimit
 		ch := idx.chunks[item.chunkIdx]
 		e := ch.entries[item.entryIdx]
 		rel := idx.relPath(ch, e)
-		// Re-verify via Lstat so a directory swapped for a symlink within the
-		// cache TTL is never exposed.
-		info, err := root.Lstat(rel)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if _, ok := lstatNoIntermediateSymlinks(root, realRoot, rel, true); !ok {
 			continue
 		}
 		out = append(out, fileSearchHit{
@@ -567,10 +650,8 @@ func (s *Server) wsSearch(ctx context.Context, query string, dirLimit, fileLimit
 		ch := idx.chunks[item.chunkIdx]
 		e := ch.entries[item.entryIdx]
 		rel := idx.relPath(ch, e)
-		// Use Lstat (never Stat) so a file swapped for a symlink within the
-		// cache TTL is rejected rather than followed.
-		info, err := root.Lstat(rel)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+		info, ok := lstatNoIntermediateSymlinks(root, realRoot, rel, false)
+		if !ok {
 			continue
 		}
 		out = append(out, fileSearchHit{
