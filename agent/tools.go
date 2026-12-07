@@ -239,7 +239,7 @@ func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = f
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
 type EnrichTrigger interface {
-	ResolveDomain(id int64, host string)
+	ResolveDomain(ctx context.Context, id int64, host string)
 	ProbeSite(ctx context.Context, id int64, url string)
 }
 
@@ -2141,6 +2141,20 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		if strings.EqualFold(confidence, "observed") {
 			confidence = "inferred"
 		}
+	}
+	// A tool_output fact the server tied to a recorded tool_result of this intent
+	// is an observation the server itself verified: factProvenance returns
+	// factProvenanceRecorded for source=tool_output only when every evidence line
+	// is in one tool_result and none was echoed from a tool input. When the caller
+	// left the confidence empty, set it to observed so the fact can prove a goal:
+	// prove_goal already accepts exactly this shape (source tool_output, provenance
+	// recorded_activity), so the "observed" label is the only thing the model still
+	// has to supply, and the item schema marks confidence optional. The source and
+	// provenance checks keep inference, target_response, third_party_intel,
+	// operator_input and unverified ties out; a confidence the caller set stays as
+	// given.
+	if confidence == "" && source == factSourceToolOutput && prov == factProvenanceRecorded {
+		confidence = "observed"
 	}
 	payload := map[string]any{"summary": it.Summary, "source": source, "provenance": prov}
 	if it.Outcome != "" && it.Outcome != "verified" && it.Outcome != "negative" && it.Outcome != "blocked" && it.Outcome != "incomplete" {
