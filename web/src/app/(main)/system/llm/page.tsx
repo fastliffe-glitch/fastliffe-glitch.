@@ -374,6 +374,7 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
     maxTokens: String(profile?.max_tokens ?? 0),
     maxTokensField: fromStore(profile?.max_tokens_field),
     ...profileAffinityModes(profile),
+    extraBody: profile?.extra_body ?? "{}",
     sessionHeaderKey: profile?.session_header_key ?? "",
     userAgent: profile?.user_agent ?? "",
     customHeaders: "",
@@ -417,6 +418,7 @@ function ProfileSheet({
     streaming,
     maxTokens,
     maxTokensField,
+    extraBody,
     sessionHeaderMode,
     sessionRecoveryMode,
     promptCacheKeyMode,
@@ -432,6 +434,19 @@ function ProfileSheet({
   const loadingModels = state.requests.models.pending;
   const setField = (patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>) =>
     dispatch({ type: "formFieldChanged", patch });
+
+  function extraBodyForRequest(): string | null {
+    if (format !== "openai-responses") return "{}";
+    const value = extraBody.trim() || "{}";
+    try {
+      const parsed = JSON.parse(value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("object required");
+    } catch {
+      toast.error(t("Extra arguments must be a JSON object"));
+      return null;
+    }
+    return value;
+  }
 
   // Every time it opens, the form is re-filled from the passed-in profile (reset to defaults when creating). Closing and reopening
   // the drawer is a clean start, leaving no leftovers from the previous profile.
@@ -470,6 +485,8 @@ function ProfileSheet({
 
   async function testConnection() {
     if (testing) return;
+    const requestExtraBody = extraBodyForRequest();
+    if (requestExtraBody === null) return;
     dispatch({ type: "request/started", key: "test" });
     try {
       // Test with the thinking parameters the profile would actually run, so a model that does not support the field fails here,
@@ -494,6 +511,7 @@ function ProfileSheet({
           session_recovery_mode: sessionRecoveryMode,
           prompt_cache_key_mode: promptCacheKeyMode,
         },
+        requestExtraBody,
       );
       // Show the reply too: only when the model demonstrably spoke is this the same as working inside a session.
       if (r.ok)
@@ -532,6 +550,8 @@ function ProfileSheet({
       toast.error(t("A custom endpoint needs a base URL"));
       return;
     }
+    const requestExtraBody = extraBodyForRequest();
+    if (requestExtraBody === null) return;
     if (saving) return;
     dispatch({ type: "request/started", key: "save" });
     try {
@@ -559,6 +579,7 @@ function ProfileSheet({
         // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
         // and the backend re-applies the same normalization; this just keeps the UI from sending contradictory values.
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
+        extra_body: requestExtraBody,
         session_header_key: sessionHeaderKey.trim(),
         user_agent: userAgent.trim(),
         custom_headers: format === "bedrock-gateway" ? customHeaders : "",
@@ -724,6 +745,20 @@ function ProfileSheet({
               </Popover>
             </div>
           </div>
+
+          {format === "openai-responses" && (
+            <div className="grid gap-2">
+              <Label htmlFor="p-extra-body">{t("Extra arguments (JSON)")}</Label>
+              <textarea
+                id="p-extra-body"
+                className="min-h-20 w-full rounded-md border bg-background px-3 py-2 font-mono text-sm"
+                value={extraBody}
+                onChange={(e) => setField({ extraBody: e.target.value })}
+                spellCheck={false}
+              />
+              <p className="text-muted-foreground text-xs">{t("Merged into each Responses API request.")}</p>
+            </div>
+          )}
 
           <div className="grid gap-2">
             <Label htmlFor="p-base-url">
