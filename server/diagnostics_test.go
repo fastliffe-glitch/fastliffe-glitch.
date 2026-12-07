@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
 )
@@ -129,6 +131,7 @@ func TestDiagnosticsRunnerFailures(t *testing.T) {
 		{"no docker", &stubSandboxClient{healthEr: sandbox.ErrDockerUnavailable}, "runner cannot reach the Docker socket", "fix_docker_socket"},
 		{"unreachable", &stubSandboxClient{healthEr: sandbox.ErrRunnerUnavailable}, "runner unreachable", "start_runner"},
 		{"health says no docker", &stubSandboxClient{health: sandbox.HealthResponse{OK: true}}, "runner cannot reach the Docker socket", "fix_docker_socket"},
+		{"health says kubernetes api down", &stubSandboxClient{health: sandbox.HealthResponse{OK: true, Backend: "kubernetes"}}, "runner cannot reach the Kubernetes API", ""},
 		{"health says not ok", &stubSandboxClient{health: sandbox.HealthResponse{Docker: true}}, "runner unreachable", "start_runner"},
 		{"no client", nil, "runner client is not configured", "configure_runner"},
 	}
@@ -206,5 +209,81 @@ func TestDiagnosticsAlwaysAnswers(t *testing.T) {
 	}
 	if c := diagFind(t, out, "secret_key"); c.Status != diagError || c.Hint != "restore_secret_key" {
 		t.Fatalf("secret_key = %+v", c)
+	}
+}
+
+func TestDiagnosticsKubernetesRunnerDetail(t *testing.T) {
+	s := diagServer(t, func(context.Context) error { return nil })
+	s.sandboxMode = sandbox.ModeRequired
+	s.sandboxClient = &stubSandboxClient{health: sandbox.HealthResponse{OK: true, Docker: true, Workers: 2, Version: "2.0", Backend: "kubernetes"}}
+	t.Setenv("ARTEX_SECRET_KEY", testDiagKey)
+
+	_, out := diagRequest(t, s)
+	c := diagFind(t, out, "sandbox_runner")
+	if c.Status != diagOK || c.Detail != "runner 2.0, 2 workers, kubernetes ok" || c.Hint != "" {
+		t.Fatalf("sandbox_runner = %+v", c)
+	}
+}
+
+func TestDiagnosticsDataDirProbeCache(t *testing.T) {
+	s := diagServer(t, func(context.Context) error { return nil })
+	oldProbe, oldTTL := diagnosticsProbe, diagnosticsProbeTTL
+	resetDiagnosticsProbeCache()
+	t.Cleanup(func() {
+		diagnosticsProbe, diagnosticsProbeTTL = oldProbe, oldTTL
+		resetDiagnosticsProbeCache()
+	})
+
+	diagnosticsProbeTTL = time.Minute
+	calls := 0
+	failing := true
+	diagnosticsProbe = func(string) error {
+		calls++
+		if failing {
+			return fmt.Errorf("open %s: access denied", s.m.dir)
+		}
+		return nil
+	}
+
+	// The probe error names a host path; the response must stay generic.
+	rec := httptest.NewRecorder()
+	s.diagnostics(rec, httptest.NewRequest(http.MethodGet, "/api/diagnostics", nil))
+	body := rec.Body.String()
+	if strings.Contains(body, filepath.Base(s.m.dir)) || strings.Contains(body, "access denied") {
+		t.Fatalf("response leaks the probe error or data dir: %s", body)
+	}
+	var out diagnosticsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode body %q: %v", body, err)
+	}
+	if c := diagFind(t, out, "data_dir"); c.Status != diagError || c.Detail != "not writable" || c.Hint != "fix_data_dir_permissions" {
+		t.Fatalf("data_dir = %+v, want generic not writable", c)
+	}
+
+	// The verdict is cached: a second call within the TTL does not probe again,
+	// and keeps reporting the failure after the directory becomes writable again.
+	failing = false
+	_, out = diagRequest(t, s)
+	if calls != 1 {
+		t.Fatalf("probe calls within TTL = %d, want 1", calls)
+	}
+	if c := diagFind(t, out, "data_dir"); c.Status != diagError {
+		t.Fatalf("cached data_dir = %+v, want the cached failure", c)
+	}
+
+	// After the TTL the probe runs again and the fresh verdict is reported.
+	diagnosticsProbeTTL = -time.Second
+	_, out = diagRequest(t, s)
+	if calls != 2 {
+		t.Fatalf("probe calls after TTL expiry = %d, want 2", calls)
+	}
+	if c := diagFind(t, out, "data_dir"); c.Status != diagOK || c.Detail != "writable" {
+		t.Fatalf("data_dir after re-probe = %+v, want writable", c)
+	}
+
+	diagnosticsProbeTTL = time.Minute
+	_, _ = diagRequest(t, s)
+	if calls != 2 {
+		t.Fatalf("probe calls within fresh TTL = %d, want 2", calls)
 	}
 }
