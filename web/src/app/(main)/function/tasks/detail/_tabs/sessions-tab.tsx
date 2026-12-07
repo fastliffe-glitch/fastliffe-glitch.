@@ -454,13 +454,27 @@ export function SessionsTab({
   taskId,
   taskPaused = false,
   pendingIntercepts,
+  initialWorkerId = "",
 }: {
   taskId: string;
   taskPaused?: boolean;
   pendingIntercepts: InterceptPendingSummary["agents"];
+  initialWorkerId?: string;
 }) {
   const approvalFocus = useApprovalFocus({ taskId });
-  const [state, dispatch] = React.useReducer(sessionsTabReducer, MAIN_ID, initSessionsTabState);
+  const initialWorkerIdRef = React.useRef(initialWorkerId);
+  initialWorkerIdRef.current = initialWorkerId;
+  const [state, dispatch] = React.useReducer(
+    sessionsTabReducer,
+    initialWorkerId !== "" ? initialWorkerId : MAIN_ID,
+    initSessionsTabState,
+  );
+
+  React.useEffect(() => {
+    if (initialWorkerId) {
+      dispatch({ type: "navChanged", patch: { selectedSessionId: initialWorkerId } });
+    }
+  }, [initialWorkerId]);
   const { store } = state;
   const { selectedSessionId, locatedSession, listOpen } = state.nav;
   const { segs: mainSegs, currentSeg, confirmNew: confirmNewMain, chatRunning: mainChatRunning } = state.main;
@@ -774,7 +788,7 @@ export function SessionsTab({
   // by session_key. EventSource auto-reconnects and (via our `id:` lines → Last-Event-
   // ID) resumes from the DB, so a dropped realtime link self-heals; seq-merge dedups.
   React.useEffect(() => {
-    dispatch({ type: "taskChanged", mainId: MAIN_ID }); // a stale worker id from the previous task must not leak in
+    dispatch({ type: "taskChanged", mainId: initialWorkerIdRef.current || MAIN_ID }); // a stale worker id from the previous task must not leak in
     snapshotRef.current = 0;
     llmToastSeqRef.current = new Set();
     reqTokenRef.current = {};
