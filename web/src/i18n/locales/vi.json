@@ -2861,5 +2861,9 @@
   "decisions from egress.jsonl": "quyết định từ egress.jsonl",
   "The per-task audit file is not being written yet.": "Tệp kiểm toán của nhiệm vụ chưa được ghi.",
   "No decisions recorded yet.": "Chưa ghi nhận quyết định nào.",
-  "Older entries are not shown.": "Các mục cũ hơn không được hiển thị."
+  "Older entries are not shown.": "Các mục cũ hơn không được hiển thị.",
+  "SSRF verification": "Xác minh SSRF",
+  "Use the exact HTTP(S) verification URL required by your SRC program. This global setting applies to new agent runs, including tasks for other programs. Clear it to restore default behavior.": "Sử dụng đúng URL xác minh HTTP(S) mà chương trình SRC yêu cầu. Cài đặt toàn cục này áp dụng cho các lượt chạy tác nhân mới, kể cả tác vụ của chương trình khác. Xóa giá trị để khôi phục hành vi mặc định.",
+  "Verification URL": "URL xác minh",
+  "The complete URL is shared with agents; do not include credentials. Saving does not contact the URL or verify SSRF. This guides agents, not network access controls.": "URL đầy đủ được chia sẻ với tác nhân; không đưa thông tin xác thực vào URL. Thao tác lưu không truy cập URL hay xác minh SSRF. Cài đặt này hướng dẫn tác nhân, không kiểm soát truy cập mạng."
 }

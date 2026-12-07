@@ -2861,5 +2861,9 @@
   "decisions from egress.jsonl": "decisões de egress.jsonl",
   "The per-task audit file is not being written yet.": "O arquivo de auditoria da tarefa ainda não está sendo gravado.",
   "No decisions recorded yet.": "Nenhuma decisão registrada ainda.",
-  "Older entries are not shown.": "Entradas mais antigas não são exibidas."
+  "Older entries are not shown.": "Entradas mais antigas não são exibidas.",
+  "SSRF verification": "Verificação de SSRF",
+  "Use the exact HTTP(S) verification URL required by your SRC program. This global setting applies to new agent runs, including tasks for other programs. Clear it to restore default behavior.": "Use a URL HTTP(S) exata exigida pelo seu programa SRC. Esta configuração global se aplica às novas execuções dos agentes, inclusive às tarefas de outros programas. Limpe o campo para restaurar o comportamento padrão.",
+  "Verification URL": "URL de verificação",
+  "The complete URL is shared with agents; do not include credentials. Saving does not contact the URL or verify SSRF. This guides agents, not network access controls.": "A URL completa é compartilhada com os agentes; não inclua credenciais. Salvar não acessa a URL nem verifica SSRF. Esta configuração orienta os agentes, mas não controla o acesso à rede."
 }

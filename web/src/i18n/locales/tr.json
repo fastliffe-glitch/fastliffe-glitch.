@@ -2861,5 +2861,9 @@
   "decisions from egress.jsonl": "egress.jsonl içindeki kararlar",
   "The per-task audit file is not being written yet.": "Görev denetim dosyası henüz yazılmıyor.",
   "No decisions recorded yet.": "Henüz karar kaydedilmedi.",
-  "Older entries are not shown.": "Daha eski kayıtlar gösterilmiyor."
+  "Older entries are not shown.": "Daha eski kayıtlar gösterilmiyor.",
+  "SSRF verification": "SSRF doğrulaması",
+  "Use the exact HTTP(S) verification URL required by your SRC program. This global setting applies to new agent runs, including tasks for other programs. Clear it to restore default behavior.": "SRC programınızın gerektirdiği HTTP(S) doğrulama URL’sini aynen kullanın. Bu genel ayar, diğer programların görevleri dahil yeni ajan çalıştırmalarına uygulanır. Varsayılan davranışı geri yüklemek için alanı temizleyin.",
+  "Verification URL": "Doğrulama URL’si",
+  "The complete URL is shared with agents; do not include credentials. Saving does not contact the URL or verify SSRF. This guides agents, not network access controls.": "URL’nin tamamı ajanlarla paylaşılır; kimlik bilgileri eklemeyin. Kaydetmek URL’ye bağlanmaz veya SSRF doğrulaması yapmaz. Bu ayar ajanlara rehberlik eder, ağ erişimini denetlemez."
 }

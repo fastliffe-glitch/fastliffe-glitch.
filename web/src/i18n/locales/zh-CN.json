@@ -2861,5 +2861,9 @@
   "decisions from egress.jsonl": "egress.jsonl 中的决策",
   "The per-task audit file is not being written yet.": "任务的审计文件尚未写入。",
   "No decisions recorded yet.": "尚未记录任何决策。",
-  "Older entries are not shown.": "更早的条目未显示。"
+  "Older entries are not shown.": "更早的条目未显示。",
+  "SSRF verification": "SSRF 验证",
+  "Use the exact HTTP(S) verification URL required by your SRC program. This global setting applies to new agent runs, including tasks for other programs. Clear it to restore default behavior.": "使用 SRC 项目要求的完整 HTTP(S) 验证地址。此全局设置适用于新启动的 agent，包括其他项目的任务。清空可恢复默认行为。",
+  "Verification URL": "验证地址",
+  "The complete URL is shared with agents; do not include credentials. Saving does not contact the URL or verify SSRF. This guides agents, not network access controls.": "完整地址会提供给 agent，请勿包含凭据。保存不会访问该地址或验证 SSRF。此设置用于指导 agent，不是网络访问控制。"
 }

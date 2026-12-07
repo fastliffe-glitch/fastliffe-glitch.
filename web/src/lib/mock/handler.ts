@@ -2328,6 +2328,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       message_total: items.filter((message) => message.direction !== "meta").length,
     };
   }
+  if (path === "/settings/ssrf-verification" && m === "GET") return { url: ssrfVerificationURL };
+  if (path === "/settings/ssrf-verification" && m === "PUT") {
+    ssrfVerificationURL = String(b.url ?? "");
+    return { url: ssrfVerificationURL };
+  }
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
@@ -2614,3 +2619,5 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     ? []
     : {};
 }
+
+let ssrfVerificationURL = "";
