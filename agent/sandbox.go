@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/gitpolicy"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
@@ -160,9 +161,13 @@ func (t *sandboxBashTool) Call(ctx context.Context, input json.RawMessage, tc *a
 		// hooksPath, which exists only in that image.
 		if tc != nil {
 			if tc.WorkingDir != "" {
-				if err := neutralizeWorkdirGit(tc.WorkingDir); err != nil {
+				removed, hooks, err := neutralizeWorkdirGit(tc.WorkingDir)
+				if err != nil {
 					return actool.Errorf("Error: git config in the working directory could not be neutralized: " + err.Error()), nil
 				}
+				// The host has no artex-git, so the panel records the incident
+				// itself. It is not read back out of the command output.
+				emitGitIncident(ctx, removed, hooks)
 			}
 			prev := tc.Env
 			tc.Env = append(append([]string{}, prev...), gitpolicy.EnvHost()...)
@@ -199,13 +204,29 @@ func (t *sandboxBashTool) Call(ctx context.Context, input json.RawMessage, tc *a
 	return formatSandboxExecResult(resp, tc), nil
 }
 
-func neutralizeWorkdirGit(dir string) error {
+func neutralizeWorkdirGit(dir string) (removed []string, hooks bool, err error) {
 	gitDir, err := gitpolicy.FindGitDir(dir, nil, nil)
 	if err != nil || gitDir == "" {
-		return err
+		return nil, false, err
 	}
-	_, _, err = gitpolicy.NeutralizeDir(gitDir)
-	return err
+	return gitpolicy.NeutralizeDir(gitDir)
+}
+
+func emitGitIncident(ctx context.Context, removed []string, hooks bool) {
+	if len(removed) == 0 && !hooks {
+		return
+	}
+	inc := gitpolicy.NewIncident(removed, hooks)
+	raw, err := json.Marshal(inc)
+	if err != nil {
+		return
+	}
+	intercept.EmitTaskActivity(ctx, db.Activity{
+		Kind:    "runtime_incident",
+		Tool:    "Bash",
+		Summary: inc.Summary(),
+		Detail:  string(raw),
+	})
 }
 
 func formatSandboxExecResult(resp sandbox.ExecResponse, tc *actool.ToolContext) actool.Result {
