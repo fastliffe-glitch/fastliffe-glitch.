@@ -681,7 +681,7 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, interp, tmp)
+	c := exec.CommandContext(runCtx, interp, "-P", tmp)
 	c.Dir = workDir
 	// The allowlist as the executor (execenv_unix.go), then the session proxy env.
 	c.Env = append(agentProcessEnv(priv), sessionEnv...)
@@ -729,10 +729,28 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// and to every connection (see sandboxHTTPTransport); a refusal is final,
 	// there is no direct fallback.
 	var sbPolicy *sandbox.EgressPolicy
+	var policyFn func(context.Context) *sandbox.EgressPolicy
 	if agent.SandboxRequired() {
-		sbPolicy = agent.SandboxEgressPolicy(ctx)
+		policyFn = func(callCtx context.Context) *sandbox.EgressPolicy {
+			if _, ok := agent.SandboxRunInfoFromContext(callCtx); ok {
+				return agent.SandboxEgressPolicy(callCtx)
+			}
+			return agent.SandboxEgressPolicy(ctx)
+		}
+		sbPolicy = policyFn(ctx)
 		if err := sbPolicy.CheckURL(ctx, rawURL); err != nil {
 			return actool.Errorf("sandbox http tool blocked: " + err.Error()), nil
+		}
+		// With the gate on, the tool's own proxy is a target too (below). It
+		// must be in the egress scope first, so a proxy the sandbox would refuse
+		// at the dial opens no approval request. CheckURL reads the host and
+		// accepts web schemes only, so a socks5 proxy is checked as http.
+		if proxy := s.toolOwnProxy(spec); proxy != "" && intercept.GateOn(ctx) {
+			if u, err := url.Parse(gateProxyURL(proxy)); err == nil && u.Host != "" {
+				if err := sbPolicy.CheckURL(ctx, "http://"+u.Host+"/"); err != nil {
+					return actool.Errorf("sandbox http tool blocked: tool proxy: " + err.Error()), nil
+				}
+			}
 		}
 	}
 	// The hook saw the parameters, not the URL they render (nor a URL written in
@@ -745,14 +763,13 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// on it is a target, as a proxy named on a Bash command line is, and the
 	// dial is checked again (httpToolTransport). Gate off, it is not checked,
 	// like the tool URL itself, which may name a loopback or private address
-	// in that mode. In required mode the sandbox policy checks the proxy dial.
-	if sbPolicy == nil {
-		if proxy := s.toolOwnProxy(spec); proxy != "" {
-			// The proxy is a direct hop: ARTEX dials it itself, so its pin binds
-			// the addresses the approval resolved, not the name alone.
-			if res := intercept.GateRenderedURL(intercept.WithDirectHop(ctx), key, gateProxyURL(proxy)); res.Code != "" {
-				return actool.Errorf(guard.TargetBlockMessage(res)), nil
-			}
+	// in that mode. In required mode too: the sandbox scope says where the
+	// panel may connect, not which targets the operator approved.
+	if proxy := s.toolOwnProxy(spec); proxy != "" {
+		// The proxy is a direct hop: ARTEX dials it itself, so its pin binds
+		// the addresses the approval resolved, not the name alone.
+		if res := intercept.GateRenderedURL(intercept.WithDirectHop(ctx), key, gateProxyURL(proxy)); res.Code != "" {
+			return actool.Errorf(guard.TargetBlockMessage(res)), nil
 		}
 	}
 	if err := intercept.CheckStatefulTool(ctx, key, nil, rawURL, method); err != nil {
@@ -778,7 +795,7 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 		client.CheckRedirect = assessmentRedirectCheck(client.CheckRedirect)
 	}
 	if sbPolicy != nil {
-		client.CheckRedirect = sandboxRedirectCheck(sbPolicy, client.CheckRedirect)
+		client.CheckRedirect = sandboxRedirectCheck(policyFn, client.CheckRedirect)
 	}
 	if secretOrigin != "" {
 		client.CheckRedirect = secretOriginRedirectCheck(secretOrigin, client.CheckRedirect)
@@ -789,7 +806,7 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	var base http.RoundTripper = http.DefaultTransport
 	tr := s.httpToolTransport(ctx, key, spec)
 	if sbPolicy != nil {
-		tr = sandboxHTTPTransport(tr, sbPolicy)
+		tr = sandboxHTTPTransport(tr, policyFn)
 	}
 	if tr != nil {
 		base = tr
@@ -930,9 +947,15 @@ func assessmentRedirectCheck(check func(*http.Request, []*http.Request) error) f
 
 // sandboxRedirectCheck refuses a redirect hop to a URL the task's egress policy
 // does not allow, before check runs: the call fails instead of following it.
-func sandboxRedirectCheck(policy *sandbox.EgressPolicy, check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+// The policy is resolved on every hop, so an approval or a revocation that lands
+// while the call is in flight applies to the redirect it governs.
+func sandboxRedirectCheck(policy func(context.Context) *sandbox.EgressPolicy, check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if err := policy.CheckURL(req.Context(), req.URL.String()); err != nil {
+		pol := policy(req.Context())
+		if pol == nil {
+			return errors.New("sandbox http tool blocked redirect: missing task egress policy")
+		}
+		if err := pol.CheckURL(req.Context(), req.URL.String()); err != nil {
 			return fmt.Errorf("sandbox http tool blocked redirect: %w", err)
 		}
 		return check(req, via)
@@ -945,8 +968,10 @@ func sandboxRedirectCheck(policy *sandbox.EgressPolicy, check func(*http.Request
 // with a proxy, the proxy is the connection checked; a direct call drops the
 // environment proxy so the dialer sees the target, and keeps the pinned dialer
 // of a gated scope underneath. Keep-alive is off on every one of them, proxy or
-// not: no connection outlives the call it was checked for.
-func sandboxHTTPTransport(tr *http.Transport, policy *sandbox.EgressPolicy) *http.Transport {
+// not: no connection outlives the call it was checked for. The policy is
+// resolved on every dial, like the redirect check, so a scope change while the
+// call is in flight is enforced on the next connection.
+func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sandbox.EgressPolicy) *http.Transport {
 	if tr == nil {
 		base, ok := http.DefaultTransport.(*http.Transport)
 		if !ok {
@@ -956,7 +981,14 @@ func sandboxHTTPTransport(tr *http.Transport, policy *sandbox.EgressPolicy) *htt
 		tr.Proxy = nil
 	}
 	tr.DisableKeepAlives = true
-	tr.DialContext = agent.SandboxScopeDialContext("http tool", policy, tr.DialContext)
+	baseDial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		pol := policy(ctx)
+		if pol == nil {
+			return nil, errors.New("sandbox http tool blocked: missing task egress policy")
+		}
+		return agent.SandboxScopeDialContext("http tool", pol, baseDial)(ctx, network, addr)
+	}
 	return tr
 }
 
@@ -964,7 +996,9 @@ func sandboxHTTPTransport(tr *http.Transport, policy *sandbox.EgressPolicy) *htt
 // (http.DefaultTransport). A call through a proxy keeps httpProxyTransport: it
 // dials the proxy, which makes the connection to the target. A direct call in
 // a gated scope connects through the pinned dialer, to addresses a pin covers;
-// so does the tool's own proxy outside required mode.
+// so does the tool's own proxy outside required mode. In required mode the
+// proxy was gated in runHTTPTool and the sandbox dialer connects only to the
+// in-scope address it resolved (sandboxHTTPTransport).
 func (s *Server) httpToolTransport(ctx context.Context, key string, spec httpExec) *http.Transport {
 	if tr := s.httpProxyTransport(spec); tr != nil {
 		if intercept.GateOn(ctx) && !agent.SandboxRequired() && s.toolOwnProxy(spec) != "" {
@@ -1185,6 +1219,6 @@ func execScriptInSandbox(ctx context.Context, key, code string, rawParams []byte
 	defer root.Remove(paramsName)
 
 	wrapper := "import sys; p, s = sys.argv[1], sys.argv[2]; sys.stdin = open(p, 'r', encoding='utf-8'); code = open(s, 'r', encoding='utf-8').read(); exec(compile(code, '<custom-tool>', 'exec'), {'__name__': '__main__'})"
-	argv := []string{"python3", "-c", wrapper, "/workspace/" + paramsName, "/workspace/" + scriptName}
+	argv := []string{"python3", "-P", "-c", wrapper, "/workspace/" + paramsName, "/workspace/" + scriptName}
 	return agent.ExecInSandbox(ctx, argv, workDir, timeoutMS, sessionEnv)
 }
